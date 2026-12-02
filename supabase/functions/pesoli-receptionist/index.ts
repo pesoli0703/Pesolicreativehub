@@ -3,11 +3,13 @@
 // Env required: GEMINI_API_KEY (set via Supabase secrets)
 // Auto-provided: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 //
+// v5: adds GET ?selftest=1 (temporary diagnostic — calls Gemini with a tiny
+// prompt and reports the raw result; remove once the key is verified).
+// v4: ZERO external imports (raw fetch to Supabase REST instead of supabase-js
+// via esm.sh) so a CDN hiccup can never kill the function. GET = health probe.
 // Flow: visitor message -> Gemini (with business system prompt) -> reply
 //       + parses hidden <!--LEAD {...}--> block -> upserts public.pesoli_chat_leads
 // Failures are also logged to pesoli_chat_leads with status='error' for diagnosis.
-
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const GEMINI_MODEL = "gemini-2.5-flash";
 const MAX_HISTORY = 12;
@@ -75,26 +77,58 @@ function parseLeadBlock(reply: string): { reply: string; lead: Record<string, st
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function logError(supabase: any, sessionId: string, history: Array<{ role: string; text: string }>, summary: string) {
+async function restUpsert(url: string, serviceKey: string, row: Record<string, unknown>): Promise<boolean> {
   try {
-    await supabase.from("pesoli_chat_leads").upsert(
-      {
-        session_id: sessionId,
-        status: "error",
-        summary: summary.slice(0, 300),
-        transcript: history.slice(-20),
-        updated_at: new Date().toISOString(),
+    const res = await fetch(`${url}/rest/v1/pesoli_chat_leads?on_conflict=session_id`, {
+      method: "POST",
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates,return=minimal",
       },
-      { onConflict: "session_id" }
-    );
+      body: JSON.stringify(row),
+    });
+    if (!res.ok) console.error("restUpsert failed:", res.status, await res.text());
+    return res.ok;
   } catch (e) {
-    console.error("logError failed:", e);
+    console.error("restUpsert threw:", e);
+    return false;
   }
 }
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method === "GET") {
+    const u = new URL(req.url);
+    if (u.searchParams.get("selftest") === "1") {
+      try {
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-goog-api-key": Deno.env.get("GEMINI_API_KEY") ?? "" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: "Reply with exactly: OK" }] }],
+              generationConfig: { maxOutputTokens: 10 },
+            }),
+          }
+        );
+        const t = await r.text();
+        return json({ selftest: r.ok ? "pass" : "fail", gemini_http: r.status, gemini_body: t.slice(0, 400) });
+      } catch (e) {
+        return json({ selftest: "fail", error: String(e).slice(0, 200) });
+      }
+    }
+    return json({
+      ok: true,
+      fn: "pesoli-receptionist",
+      v: 5,
+      has_gemini_key: !!Deno.env.get("GEMINI_API_KEY"),
+      model: GEMINI_MODEL,
+      time: new Date().toISOString(),
+    });
+  }
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
 
   const apiKey = Deno.env.get("GEMINI_API_KEY");
@@ -113,15 +147,19 @@ Deno.serve(async (req) => {
     return json({ error: "A session_id and a user message are required" }, 400);
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let supabase: any = null;
-  try {
-    const url = Deno.env.get("SUPABASE_URL");
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    if (url && serviceKey) supabase = createClient(url, serviceKey);
-  } catch (e) {
-    console.error("supabase client init failed:", e);
-  }
+  const sbUrl = Deno.env.get("SUPABASE_URL") ?? "";
+  const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const canSave = !!sbUrl && !!sbKey;
+  const logError = (summary: string) =>
+    canSave
+      ? restUpsert(sbUrl, sbKey, {
+          session_id: sessionId,
+          status: "error",
+          summary: summary.slice(0, 300),
+          transcript: history.slice(-20),
+          updated_at: new Date().toISOString(),
+        })
+      : Promise.resolve(false);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25000);
@@ -147,46 +185,42 @@ Deno.serve(async (req) => {
     if (!geminiRes.ok) {
       const errText = await geminiRes.text();
       console.error("Gemini error:", geminiRes.status, errText);
-      if (supabase) await logError(supabase, sessionId, history, `gemini_http_${geminiRes.status}: ${errText}`);
+      await logError(`gemini_http_${geminiRes.status}: ${errText}`);
       return json({ error: "Our assistant is resting 😅 Please tap WhatsApp below and we'll reply fast!" }, 502);
     }
     const data = await geminiRes.json();
     replyText = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text ?? "").join("") ?? "";
     if (!replyText.trim()) {
-      if (supabase) await logError(supabase, sessionId, history, `gemini_empty_reply: ${JSON.stringify(data).slice(0, 200)}`);
+      await logError(`gemini_empty_reply: ${JSON.stringify(data).slice(0, 200)}`);
       return json({ error: "Empty reply — please try again or use WhatsApp!" }, 502);
     }
   } catch (e) {
     clearTimeout(timeout);
     console.error("Gemini fetch failed:", e);
-    if (supabase) await logError(supabase, sessionId, history, `gemini_fetch_failed: ${String(e).slice(0, 200)}`);
+    await logError(`gemini_fetch_failed: ${String(e).slice(0, 200)}`);
     return json({ error: "Network hiccup 😅 Please try again or tap WhatsApp below!" }, 502);
   }
 
   const { reply, lead } = parseLeadBlock(replyText);
 
   let leadCaptured = false;
-  try {
-    if (supabase) {
-      const transcript = [...history, { role: "assistant", text: reply }].slice(-40);
-      const patch: Record<string, unknown> = { transcript, updated_at: new Date().toISOString() };
-      if (lead) {
-        patch.name = lead.name.trim().slice(0, 80);
-        if (typeof lead.phone === "string" && lead.phone.trim()) patch.phone = lead.phone.trim().slice(0, 40);
-        if (typeof lead.service === "string" && lead.service.trim()) patch.service_interest = lead.service.trim().slice(0, 40);
-        if (typeof lead.summary === "string" && lead.summary.trim()) patch.summary = lead.summary.trim().slice(0, 300);
-        patch.status = "lead";
-        leadCaptured = true;
-      } else {
-        patch.status = "chatting";
-      }
-      await supabase.from("pesoli_chat_leads").upsert(
-        { session_id: sessionId, ...patch },
-        { onConflict: "session_id" }
-      );
+  if (canSave) {
+    const transcript = [...history, { role: "assistant", text: reply }].slice(-40);
+    const row: Record<string, unknown> = {
+      session_id: sessionId,
+      transcript,
+      status: "chatting",
+      updated_at: new Date().toISOString(),
+    };
+    if (lead) {
+      row.name = lead.name.trim().slice(0, 80);
+      if (typeof lead.phone === "string" && lead.phone.trim()) row.phone = lead.phone.trim().slice(0, 40);
+      if (typeof lead.service === "string" && lead.service.trim()) row.service_interest = lead.service.trim().slice(0, 40);
+      if (typeof lead.summary === "string" && lead.summary.trim()) row.summary = lead.summary.trim().slice(0, 300);
+      row.status = "lead";
+      leadCaptured = true;
     }
-  } catch (e) {
-    console.error("Lead save failed:", e);
+    await restUpsert(sbUrl, sbKey, row);
   }
 
   return json({ reply, lead_captured: leadCaptured, session_id: sessionId });
