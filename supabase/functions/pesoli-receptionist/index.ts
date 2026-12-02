@@ -5,6 +5,7 @@
 //
 // Flow: visitor message -> Gemini (with business system prompt) -> reply
 //       + parses hidden <!--LEAD {...}--> block -> upserts public.pesoli_chat_leads
+// Failures are also logged to pesoli_chat_leads with status='error' for diagnosis.
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
@@ -74,6 +75,24 @@ function parseLeadBlock(reply: string): { reply: string; lead: Record<string, st
   }
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function logError(supabase: any, sessionId: string, history: Array<{ role: string; text: string }>, summary: string) {
+  try {
+    await supabase.from("pesoli_chat_leads").upsert(
+      {
+        session_id: sessionId,
+        status: "error",
+        summary: summary.slice(0, 300),
+        transcript: history.slice(-20),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "session_id" }
+    );
+  } catch (e) {
+    console.error("logError failed:", e);
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
@@ -94,7 +113,16 @@ Deno.serve(async (req) => {
     return json({ error: "A session_id and a user message are required" }, 400);
   }
 
-  // --- Call Gemini ---
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let supabase: any = null;
+  try {
+    const url = Deno.env.get("SUPABASE_URL");
+    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    if (url && serviceKey) supabase = createClient(url, serviceKey);
+  } catch (e) {
+    console.error("supabase client init failed:", e);
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25000);
   let replyText = "";
@@ -117,27 +145,29 @@ Deno.serve(async (req) => {
     );
     clearTimeout(timeout);
     if (!geminiRes.ok) {
-      console.error("Gemini error:", geminiRes.status, await geminiRes.text());
+      const errText = await geminiRes.text();
+      console.error("Gemini error:", geminiRes.status, errText);
+      if (supabase) await logError(supabase, sessionId, history, `gemini_http_${geminiRes.status}: ${errText}`);
       return json({ error: "Our assistant is resting 😅 Please tap WhatsApp below and we'll reply fast!" }, 502);
     }
     const data = await geminiRes.json();
     replyText = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text ?? "").join("") ?? "";
-    if (!replyText.trim()) return json({ error: "Empty reply — please try again or use WhatsApp!" }, 502);
+    if (!replyText.trim()) {
+      if (supabase) await logError(supabase, sessionId, history, `gemini_empty_reply: ${JSON.stringify(data).slice(0, 200)}`);
+      return json({ error: "Empty reply — please try again or use WhatsApp!" }, 502);
+    }
   } catch (e) {
     clearTimeout(timeout);
     console.error("Gemini fetch failed:", e);
+    if (supabase) await logError(supabase, sessionId, history, `gemini_fetch_failed: ${String(e).slice(0, 200)}`);
     return json({ error: "Network hiccup 😅 Please try again or tap WhatsApp below!" }, 502);
   }
 
   const { reply, lead } = parseLeadBlock(replyText);
 
-  // --- Save to Supabase (never blocks the reply) ---
   let leadCaptured = false;
   try {
-    const url = Deno.env.get("SUPABASE_URL");
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    if (url && serviceKey) {
-      const supabase = createClient(url, serviceKey);
+    if (supabase) {
       const transcript = [...history, { role: "assistant", text: reply }].slice(-40);
       const patch: Record<string, unknown> = { transcript, updated_at: new Date().toISOString() };
       if (lead) {
@@ -147,6 +177,8 @@ Deno.serve(async (req) => {
         if (typeof lead.summary === "string" && lead.summary.trim()) patch.summary = lead.summary.trim().slice(0, 300);
         patch.status = "lead";
         leadCaptured = true;
+      } else {
+        patch.status = "chatting";
       }
       await supabase.from("pesoli_chat_leads").upsert(
         { session_id: sessionId, ...patch },
