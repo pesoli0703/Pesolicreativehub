@@ -16,19 +16,21 @@
 
     <title>Pesoli Creative Hub | Premium Photo Restoration & Portrait Design</title>
 
-    <link rel="preconnect" href="https://i.ibb.co">
-    <link rel="preconnect" href="https://cdnjs.cloudflare.com">
+    <!-- Resource hints: preconnect to image/font CDNs, dns-prefetch for GSAP -->
+    <link rel="preconnect" href="https://i.ibb.co" fetchpriority="high">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="dns-prefetch" href="https://cdnjs.cloudflare.com">
 
+    <!-- Preload ONLY the LCP hero image (first slide). Other slides load lazily via JS. -->
     <link rel="preload" as="image" fetchpriority="high" href="https://i.ibb.co/MDsqgVV5/51129924-0-B57-474-B-8382-DF985-C017-E62.png">
 
-    <!-- Deferred: GSAP is only needed for below-the-fold scroll animations, must not block first paint -->
-    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
-    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/ScrollTrigger.min.js"></script>
-
-    <!-- Slimmed from 10 weights to 5: only weights actually used (400/600/700 + headings 600/700) -->
-    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet">
+    <!-- Optional animation CDN is loaded after the first paint; no third-party script blocks content. -->
+    <!-- Fonts: non-render-blocking via media=print trick + onload swap.
+         display=swap already ensures text shows immediately with fallback font. -->
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=Playfair+Display:wght@600;700&display=swap">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet"></noscript>
 
     <style>
         :root {
@@ -1166,6 +1168,44 @@
             .back-to-top     { bottom: 90px; right: 20px; }
             .before-after-grid { grid-template-columns: 1fr; gap: 40px; }
         }
+
+        /* ===== PERFORMANCE: skip rendering off-screen sections (big win on mobile) ===== */
+        section.section-padding {
+            content-visibility: auto;
+            contain-intrinsic-size: auto 600px;
+        }
+        /* Hero must always render immediately */
+        #home, section:first-of-type {
+            content-visibility: visible;
+        }
+
+        /* ===== PERFORMANCE: backdrop-filter is GPU-heavy on low-end Android — disable on mobile ===== */
+        @media (max-width: 768px) {
+            .glass-effect, .header, .mobile-nav {
+                backdrop-filter: none;
+                -webkit-backdrop-filter: none;
+            }
+            .header { background: rgba(0, 0, 0, 0.92); }
+            /* Use svh so mobile browser chrome doesn't cause jump/resize */
+            .hero-slideshow { height: 100svh; }
+            /* Smaller section padding on mobile = less paint area */
+            .section-padding { padding: 56px 16px; }
+        }
+
+        /* ===== PERFORMANCE: contain gallery items to avoid layout thrash ===== */
+        .gallery-item, .before-after-wrapper, .service-card, .feature-card {
+            contain: layout style;
+        }
+
+        /* ===== PERFORMANCE: respect reduced-motion (also saves battery/CPU) ===== */
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+                scroll-behavior: auto !important;
+            }
+        }
     </style>
 </head>
 <body>
@@ -1213,6 +1253,19 @@
             <p style="margin-top:20px; color:var(--gold); font-size:0.9rem; letter-spacing:3px;">LOADING PORTFOLIO</p>
         </div>
     </div>
+    <!-- Hide loader on first paint — never block content waiting for CDN/fonts/images -->
+    <script>
+        (function(){
+            var hide = function(){ var l = document.getElementById('loader'); if(l) l.classList.add('hidden'); };
+            if (document.readyState === 'complete') { hide(); }
+            else {
+                // Hide after first paint (next frame) so users see content instantly
+                requestAnimationFrame(function(){ requestAnimationFrame(hide); });
+                // Hard fallback: never trap user > 800ms
+                setTimeout(hide, 800);
+            }
+        })();
+    </script>
 
     <div class="mouse-glow" id="mouseGlow" aria-hidden="true"></div>
 
@@ -1944,12 +1997,16 @@
         const scrollBar = document.getElementById('scrollProgress');
         const backToTop = document.getElementById('backToTop');
 
+        let scrollTicking = false;
         window.addEventListener('scroll', () => {
-            const total = document.documentElement.scrollHeight - window.innerHeight;
-            if (total > 0) {
-                scrollBar.style.width = ((window.scrollY / total) * 100) + '%';
-            }
-            backToTop.classList.toggle('show', window.scrollY > 400);
+            if (scrollTicking) return;
+            scrollTicking = true;
+            requestAnimationFrame(() => {
+                const total = document.documentElement.scrollHeight - window.innerHeight;
+                if (total > 0) scrollBar.style.width = ((window.scrollY / total) * 100) + '%';
+                backToTop.classList.toggle('show', window.scrollY > 400);
+                scrollTicking = false;
+            });
         }, { passive: true });
 
         backToTop.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
@@ -1978,9 +2035,16 @@
         /* MOUSE GLOW */
         if (window.matchMedia('(pointer: fine)').matches) {
             const glow = document.getElementById('mouseGlow');
+            let mouseX = 0, mouseY = 0, glowTicking = false;
             document.addEventListener('mousemove', e => {
-                glow.style.transform = `translate3d(${e.clientX - 150}px, ${e.clientY - 150}px, 0)`;
-                glow.style.opacity   = '1';
+                mouseX = e.clientX; mouseY = e.clientY;
+                if (glowTicking) return;
+                glowTicking = true;
+                requestAnimationFrame(() => {
+                    glow.style.transform = `translate3d(${mouseX - 150}px, ${mouseY - 150}px, 0)`;
+                    glow.style.opacity = '1';
+                    glowTicking = false;
+                });
             }, { passive: true });
         }
 
@@ -2035,6 +2099,23 @@
             });
         }
 
+        /* Load optional animation dependencies only after the main page is interactive. */
+        function loadAnimationsAfterPaint() {
+            const loadScript = (src) => new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                script.src = src;
+                script.async = true;
+                script.onload = resolve;
+                script.onerror = reject;
+                document.head.appendChild(script);
+            });
+            const start = () => loadScript('https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js')
+                .then(() => loadScript('https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/ScrollTrigger.min.js'))
+                .then(initAnimations)
+                .catch(() => {}); // Animation is optional; never block page content.
+            if ('requestIdleCallback' in window) requestIdleCallback(start, { timeout: 5000 });
+            else setTimeout(start, 2500);
+        }
 
         /* AI RECEPTIONIST */
         const AI_CHAT = {
@@ -2184,7 +2265,7 @@
             buildBeforeAfter();
             startSlideshow();
             lazyLoadHeroSlides();
-            initAnimations();
+            loadAnimationsAfterPaint();
         }
 
         if (document.readyState === 'loading') {
